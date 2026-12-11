@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Enhancements
+
+* Add `:req_options` to `NimbleZTA.Cloudflare` to configure its requests to Cloudflare
+
 ## v0.1.3 (2026-09-24)
 
 ### Security fix

@@ -189,4 +189,52 @@ defmodule NimbleZTA.CloudflareTest do
     start_supervised!({Cloudflare, options})
     assert {_conn, nil} = Cloudflare.authenticate(@name, conn, fields: @fields)
   end
+
+  def router_requiring_custom_header(conn, _opts) do
+    case {conn.request_path, get_req_header(conn, "x-custom")} do
+      {_path, []} -> send_resp(conn, 403, "")
+      {"/certs", ["1"]} -> json_key(conn, nil)
+      {"/user_identity", ["1"]} -> valid_user_identity(conn, nil)
+    end
+  end
+
+  def router_requiring_token_cookie(conn, _opts) do
+    case {conn.request_path, get_req_header(conn, "cookie")} do
+      {"/certs", _cookie} ->
+        json_key(conn, nil)
+
+      {"/user_identity", ["CF_Authorization=" <> @identity_based_signed_jwt]} ->
+        valid_user_identity(conn, nil)
+
+      {"/user_identity", _cookie} ->
+        send_resp(conn, 403, "")
+    end
+  end
+
+  @tag bypass: &__MODULE__.router_requiring_custom_header/2
+  test "uses :req_options for the certs and user identity requests", %{
+    options: options,
+    conn: conn
+  } do
+    options = Keyword.put(options, :req_options, headers: [{"x-custom", "1"}])
+    start_supervised!({Cloudflare, options})
+
+    assert {_conn, %{id: "1234567890"}} = Cloudflare.authenticate(@name, conn, fields: @fields)
+  end
+
+  @tag bypass: &__MODULE__.router_requiring_token_cookie/2
+  test "does not let :req_options override the url or the cookie", %{
+    options: options,
+    conn: conn
+  } do
+    req_options = [
+      url: "http://elsewhere.invalid/other",
+      headers: [{"cookie", "CF_Authorization=other"}]
+    ]
+
+    options = Keyword.put(options, :req_options, req_options)
+    start_supervised!({Cloudflare, options})
+
+    assert {_conn, %{id: "1234567890"}} = Cloudflare.authenticate(@name, conn, fields: @fields)
+  end
 end

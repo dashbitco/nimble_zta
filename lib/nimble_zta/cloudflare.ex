@@ -24,6 +24,31 @@ defmodule NimbleZTA.Cloudflare do
       for machine-to-machine authentication.
       Reference: https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/authorization-cookie/application-token/#service-token-authentication
 
+  ## Options
+
+    * `:name` - the name to register the process under (required)
+
+    * `:identity_key` - your Cloudflare team name (required)
+
+    * `:req_options` - options given to `Req.new/1` and used for every request
+      to Cloudflare: fetching the signing keys and fetching the user identity.
+      Defaults to `[]`.
+
+  For example, NAT gateways often drop idle connections before Cloudflare
+  closes them, so a pooled connection may be dead by the time it is reused.
+  To discard pooled connections that have been idle for too long, start a
+  Finch pool with `:conn_max_idle_time` and give it to `:req_options`:
+
+      children = [
+        {Finch, name: MyApp.ZTAFinch, pools: %{default: [conn_max_idle_time: :timer.minutes(5)]}},
+        {NimbleZTA.Cloudflare,
+         name: MyApp.ZTA,
+         identity_key: "your-team-name",
+         req_options: [finch: MyApp.ZTAFinch]}
+      ]
+
+  On Req 0.7 or later, pass `finch: [name: MyApp.ZTAFinch]` instead.
+
   For more information about Cloudflare Zero Trust,
   see: https://developers.cloudflare.com/cloudflare-one/.
   """
@@ -44,21 +69,22 @@ defmodule NimbleZTA.Cloudflare do
   }
 
   @doc false
-  defstruct [:req_options, :identity, :name]
+  defstruct [:req, :identity, :name]
 
   @doc false
   def start_link(opts) do
     identity = opts[:custom_identity] || identity(opts[:identity_key])
     name = Keyword.fetch!(opts, :name)
-    options = [req_options: [url: identity.certs], identity: identity, name: name]
+    req = Req.new(Keyword.get(opts, :req_options, []))
+    options = [req: req, identity: identity, name: name]
     GenServer.start_link(__MODULE__, options, name: name)
   end
 
   @impl true
   def authenticate(name, conn, _opts \\ []) do
     token = get_req_header(conn, @assertion)
-    {identity, keys} = NimbleZTA.get(name)
-    {conn, authenticate_user(token, identity, keys)}
+    {identity, keys, req} = NimbleZTA.get(name)
+    {conn, authenticate_user(token, identity, keys, req)}
   end
 
   @impl true
@@ -73,18 +99,18 @@ defmodule NimbleZTA.Cloudflare do
   end
 
   defp renew(state) do
-    Logger.debug("[#{inspect(__MODULE__)}] requesting #{inspect(state.req_options)}")
-    keys = Req.request!(state.req_options).body["keys"]
+    Logger.debug("[#{inspect(__MODULE__)}] requesting #{inspect(state.identity.certs)}")
+    keys = Req.request!(state.req, url: state.identity.certs).body["keys"]
     Process.send_after(self(), :renew, @renew_after)
-    NimbleZTA.put(state.name, {state.identity, keys})
+    NimbleZTA.put(state.name, {state.identity, keys, state.req})
     state
   end
 
-  defp authenticate_user(token, identity, keys) do
+  defp authenticate_user(token, identity, keys, req) do
     with [encoded_token] <- token,
          {:ok, token} <- verify_token(encoded_token, keys),
          :ok <- verify_iss(token, identity.iss),
-         {:ok, metadata} <- get_metadata(token, encoded_token, identity.user_identity) do
+         {:ok, metadata} <- get_metadata(token, encoded_token, identity.user_identity, req) do
       for({k, v} <- metadata, new_k = @fields[k], do: {new_k, v}, into: %{payload: metadata})
     else
       _ -> nil
@@ -103,7 +129,7 @@ defmodule NimbleZTA.Cloudflare do
   defp verify_iss(%{fields: %{"iss" => iss}}, iss), do: :ok
   defp verify_iss(_, _), do: :error
 
-  defp get_metadata(token, encoded_token, url) do
+  defp get_metadata(token, encoded_token, url, req) do
     case token.fields do
       %{
         "aud" => _,
@@ -118,7 +144,7 @@ defmodule NimbleZTA.Cloudflare do
 
       _ ->
         cookie = "CF_Authorization=#{encoded_token}"
-        resp = Req.request!(url: url, headers: [cookie: cookie])
+        resp = Req.request!(req, url: url, headers: [cookie: cookie])
 
         if resp.status == 200,
           do: {:ok, Map.put(resp.body, "strategy", "user_identity")},
